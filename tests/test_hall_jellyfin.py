@@ -1060,7 +1060,7 @@ def test_upstream_requests_bound_a_dead_connection():
 
     timeout = request_timeout(45.0)
     assert timeout.total == 45.0
-    assert timeout.connect == 8.0
+    assert timeout.connect == 4.0
     assert timeout.sock_read == 20.0
     # Short requests keep their own total; the read bound shrinks with it.
     assert request_timeout(10.0).sock_read == 10.0

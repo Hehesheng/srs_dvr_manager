@@ -84,7 +84,7 @@ SEGMENT_TRY_LIMIT = 5
 # so a Wi-Fi drop that black-holes the connection sits there until the whole
 # request gives up.  These bound the parts that stall first: a handshake that
 # goes nowhere, and a stream that stops delivering bytes.
-CONNECT_TIMEOUT = 8.0
+CONNECT_TIMEOUT = 4.0
 READ_TIMEOUT = 20.0
 # How long a segment may spend going through retries before the player is told
 # it failed.  It has its own fragment timeout; keeping this below it leaves
