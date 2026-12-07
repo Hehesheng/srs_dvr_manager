@@ -267,7 +267,13 @@ class HallManager:
         if self._started:
             return
         self._session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=25, connect=8, sock_read=20)
+            # One pooled session for all upstream calls, so segment requests
+            # reuse the connection they already have instead of paying a TCP
+            # (and TLS) handshake per fragment.  Keep-alive is left open longer
+            # than the segment interval, so a room that is paused for a while
+            # still finds a warm connection when it resumes.
+            connector=aiohttp.TCPConnector(keepalive_timeout=60),
+            timeout=aiohttp.ClientTimeout(total=25, connect=8, sock_read=20),
         )
         self._started = True
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())

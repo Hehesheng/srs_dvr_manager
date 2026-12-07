@@ -21,6 +21,7 @@ from hall.jellyfin import (
     clean_vtt,
     normalize_jellyfin_url,
     playback_mode,
+    request_timeout,
     segment_item_offset,
     subtitle_streams,
 )
@@ -1003,6 +1004,66 @@ def test_a_connection_that_stays_broken_is_still_reported():
         asyncio.run(client.read_segment(session, hls, 0))
     assert excinfo.value.code == "JELLYFIN_UNAVAILABLE"
     assert client.session.calls == 5
+
+
+def test_a_segment_read_that_stalls_is_tried_again():
+    """A link that goes quiet mid-segment must not eat the whole request.
+
+    The per-request timeout is what notices the dead connection; without a
+    retry the viewer sees a 5xx for a hiccup the next connection would have
+    ridden out.
+    """
+
+    class Response:
+        status = 200
+
+        async def read(self):
+            return b"TS-DATA"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class StallingSession:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, url, **kwargs):
+            self.calls += 1
+            if self.calls < 3:
+                raise asyncio.TimeoutError()
+            return Response()
+
+    client = JellyfinClient(None, "http://jelly.invalid", 8_000_000)
+    client.session = StallingSession()
+    hls = HlsSession(
+        item_id="x",
+        media_source_id="ms-1",
+        play_session_id="ps-1",
+        live_url="http://jelly.invalid/videos/x/live.m3u8",
+        start_seconds=0.0,
+    )
+    session = JellyfinSession(token="t", user_id="u", user_name="n", device_id="d")
+    hls.segments = {0: "http://jelly.invalid/hls/abc/abc0.ts"}
+    assert asyncio.run(client.read_segment(session, hls, 0)) == b"TS-DATA"
+    assert client.session.calls == 3
+
+
+def test_upstream_requests_bound_a_dead_connection():
+    """``total`` alone leaves connect and read unbounded.
+
+    A Wi-Fi drop black-holes the socket: the connect that never answers and the
+    read that never arrives both used to wait for the whole 45 s request.
+    """
+
+    timeout = request_timeout(45.0)
+    assert timeout.total == 45.0
+    assert timeout.connect == 8.0
+    assert timeout.sock_read == 20.0
+    # Short requests keep their own total; the read bound shrinks with it.
+    assert request_timeout(10.0).sock_read == 10.0
 
 
 def test_clean_vtt_drops_ass_overrides_and_region_header():

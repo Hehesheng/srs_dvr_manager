@@ -80,6 +80,23 @@ SEGMENT_WAIT = 20.0
 # handful of readers lose the segment they were part-way through.  How many
 # times a segment is asked for before the player is told it failed.
 SEGMENT_TRY_LIMIT = 5
+# ``ClientTimeout(total=...)`` on its own leaves connect and read unbounded,
+# so a Wi-Fi drop that black-holes the connection sits there until the whole
+# request gives up.  These bound the parts that stall first: a handshake that
+# goes nowhere, and a stream that stops delivering bytes.
+CONNECT_TIMEOUT = 8.0
+READ_TIMEOUT = 20.0
+# How long a segment may spend going through retries before the player is told
+# it failed.  It has its own fragment timeout; keeping this below it leaves
+# room for one more attempt on the player's side.
+SEGMENT_RETRY_BUDGET = 30.0
+
+
+def request_timeout(total: float) -> aiohttp.ClientTimeout:
+    """A timeout that also notices a connection that died mid-flight."""
+    return aiohttp.ClientTimeout(
+        total=total, connect=CONNECT_TIMEOUT, sock_read=min(READ_TIMEOUT, total)
+    )
 
 
 class JellyfinError(Exception):
@@ -601,7 +618,7 @@ class JellyfinClient:
                 url,
                 headers=self._headers(token, device_id),
                 json=body,
-                timeout=aiohttp.ClientTimeout(total=timeout),
+                timeout=request_timeout(timeout),
             ) as response:
                 if response.status == 401:
                     raise JellyfinAuthError("Jellyfin 认证已失效，请重新登录")
@@ -895,7 +912,7 @@ class JellyfinClient:
         headers["Range"] = "bytes=0-0"
         try:
             async with self.session.get(
-                url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)
+                url, headers=headers, timeout=request_timeout(20.0)
             ) as response:
                 if response.status == 401:
                     raise JellyfinAuthError("Jellyfin 认证已失效，请重新登录")
@@ -923,7 +940,7 @@ class JellyfinClient:
         headers["Range"] = f"bytes={offset}-{offset + length - 1}"
         try:
             async with self.session.get(
-                url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)
+                url, headers=headers, timeout=request_timeout(30.0)
             ) as response:
                 if response.status == 401:
                     raise JellyfinAuthError("Jellyfin 认证已失效，请重新登录")
@@ -1256,20 +1273,26 @@ class JellyfinClient:
     async def read_segment(
         self, session: JellyfinSession, hls: HlsSession, index: int
     ) -> bytes:
-        deadline = time.monotonic() + SEGMENT_WAIT
+        started = time.monotonic()
+        deadline = started + SEGMENT_WAIT
+        retry_until = started + SEGMENT_RETRY_BUDGET
         if index not in hls.segments:
             await self.refresh_playlist(session, hls)
         if index not in hls.segments:
             raise JellyfinError("Jellyfin 播放列表里没有这个分片", "JELLYFIN_TRANSCODE_FAILED", 404)
         url = self._with_token(hls.segments[index], session)
         tries = 0
+
+        def can_retry() -> bool:
+            return tries < SEGMENT_TRY_LIMIT and time.monotonic() < retry_until
+
         while True:
             tries += 1
             try:
                 async with self.session.get(
                     url,
                     headers={"Accept": "*/*"},
-                    timeout=aiohttp.ClientTimeout(total=SEGMENT_TIMEOUT),
+                    timeout=request_timeout(SEGMENT_TIMEOUT),
                 ) as response:
                     if response.status == 404 and time.monotonic() < deadline:
                         # Listed, but the encoder has not written it yet.  It
@@ -1281,7 +1304,7 @@ class JellyfinClient:
                         raise JellyfinError(
                             "转码分片还没准备好", "JELLYFIN_TRANSCODE_FAILED", 404
                         )
-                    if response.status >= 500 and tries < SEGMENT_TRY_LIMIT:
+                    if response.status >= 500 and can_retry():
                         # Replacing an encoder makes Jellyfin answer 5xx for a
                         # moment -- the same moment that drops connections.
                         await asyncio.sleep(0.4)
@@ -1295,6 +1318,12 @@ class JellyfinClient:
             except JellyfinError:
                 raise
             except asyncio.TimeoutError:
+                # The read went quiet for longer than a healthy connection
+                # would: usually a dropped link rather than a slow encoder.
+                # The next attempt starts on a fresh connection.
+                if can_retry():
+                    await asyncio.sleep(0.4)
+                    continue
                 raise JellyfinError("Jellyfin 分片读取超时", "JELLYFIN_TRANSCODE_FAILED", 504)
             except aiohttp.ClientError as exc:
                 # Stopping an encoding kills the response the segment was
@@ -1302,7 +1331,7 @@ class JellyfinClient:
                 # connection.  Retrying picks the segment up from the stream
                 # that replaced it; only a connection that stays broken is
                 # worth telling the player about.
-                if tries < SEGMENT_TRY_LIMIT:
+                if can_retry():
                     await asyncio.sleep(0.4)
                     continue
                 logger.warning(
