@@ -269,10 +269,11 @@ class HallManager:
         self._session = aiohttp.ClientSession(
             # One pooled session for all upstream calls, so segment requests
             # reuse the connection they already have instead of paying a TCP
-            # (and TLS) handshake per fragment.  Keep-alive is left open longer
-            # than the segment interval, so a room that is paused for a while
-            # still finds a warm connection when it resumes.
-            connector=aiohttp.TCPConnector(keepalive_timeout=60),
+            # (and TLS) handshake per fragment.  Keep-alive sits far beyond any
+            # pause a room is likely to see, so resuming playback still finds a
+            # warm connection; if the peer drops it first, the next read simply
+            # reconnects and retries.
+            connector=aiohttp.TCPConnector(keepalive_timeout=300),
             timeout=aiohttp.ClientTimeout(total=25, connect=8, sock_read=20),
         )
         self._started = True
